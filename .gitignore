@@ -1,0 +1,28 @@
+# Python & virtual environments
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+
+# Environment variables
+.env
+
+# Scraped outputs, databases & logs
+output*/
+*.db
+*.db-shm
+*.db-wal
+*.csv
+*.xlsx
+*.jsonl
+
+# Local browser-saved HTML test pages
+*.html
+*_files/
+
+# OS / IDE clutter
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

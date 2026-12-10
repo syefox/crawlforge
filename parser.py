@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import logging
 import re
 import sys
@@ -43,6 +44,15 @@ SITE_PROFILES: dict[str, dict[str, str]] = {
         "availability": "[data-qa='product-noon-express']",
         "rating": "[data-qa*='rating'], [class*='rating']",
     },
+    "namshi": {
+        "wait_for": "a[href*='/p/']",
+        "card": "a[href*='/p/']",
+        "title": "[class*='title'], [class*='name'], h2, h3",
+        "link": "a[href*='/p/']",
+        "price": "[class*='sale'], [class*='special'], [class*='price']",
+        "availability": "[class*='stock'], [class*='delivery'], [class*='rocket']",
+        "rating": "[class*='rating']",
+    },
     "penske": {
         "wait_for": "a[href*='/cars/details-']",
         "card": "[data-vin], .vehicle-card, .inventory-item, [class*='vehicle-card'], [class*='inventory-card'], article",
@@ -71,9 +81,19 @@ NOON_FULFILLMENT_LABELS: dict[str, str] = {
     "global": "Noon Global",
 }
 
+NAMSHI_LOCALE_CURRENCY: dict[str, str] = {
+    "uae": "AED",
+    "saudi": "SAR",
+    "kuwait": "KWD",
+    "qatar": "QAR",
+    "bahrain": "BHD",
+    "oman": "OMR",
+}
+
 NUMERIC_RATING_REGEX = re.compile(r"\b([1-5](?:\.\d+)?)\b")
 CURRENCY_PRICE_REGEX = re.compile(r"([£$€¥]\s*\d[\d,]*(?:\.\d{1,2})?)")
 NOON_SKU_REGEX = re.compile(r"/([A-Za-z0-9]+)/p(?:/|$)")
+NEXT_FLIGHT_PUSH_REGEX = re.compile(r'self\.__next_f\.push\(\[\s*1\s*,\s*("(?:[^"\\]|\\.)*")\s*\]\)')
 VIN_REGEX = re.compile(r"\b([A-HJ-NPR-Z0-9]{17})\b")
 PENSKE_PRICE_REGEX = re.compile(r"\$\s*(\d{1,3}(?:,\d{3})+|\d{4,})(?:\.\d{2})?(?!\s*(?:/|per)\s*mo)")
 PENSKE_MILEAGE_REGEX = re.compile(r"\b(\d{1,3}(?:,\d{3})+|\d+)\s*(?:mi\.?|miles)\b", re.IGNORECASE)
@@ -86,6 +106,8 @@ def detect_site_key(url: str) -> str:
     host = urlparse(url).netloc.lower()
     if "amazon." in host:
         return "amazon"
+    if "namshi.com" in host:
+        return "namshi"
     if "noon.com" in host:
         return "noon"
     if "penskeautomotive.com" in host or "penskecars.com" in host:
@@ -105,13 +127,11 @@ def _extract_rating(card: Tag, selector: str) -> int | None:
     if not rating_el:
         return None
 
-    # CSS class ratings (books.toscrape.com: "star-rating Four")
     for css_class in rating_el.get("class", []):
         mapped = STAR_RATING_MAP.get(css_class.lower())
         if mapped is not None:
             return mapped
 
-    # Text ratings (Amazon "4.6 out of 5 stars", Noon "4.5")
     text = rating_el.get_text(" ", strip=True)
     match = NUMERIC_RATING_REGEX.search(text)
     if match:
@@ -227,7 +247,6 @@ def _extract_amazon_card(
 
 
 def _infer_noon_currency(url: str) -> str:
-    """Infer currency from Noon's country locale path (Noon uses a custom icon glyph for AED)."""
     path = urlparse(url).path.lower()
     if "/saudi-" in path:
         return "SAR"
@@ -253,7 +272,6 @@ def _extract_noon_card(
     href = str(link_el.get("href", "")).strip() if link_el else ""
     full_url = urljoin(page_url, href) if href else ""
 
-    # Strip Noon's long tracking query (?o=...&pcl=...) to keep canonical URLs clean
     sku: str | None = None
     canonical_url = full_url
     if full_url:
@@ -264,7 +282,6 @@ def _extract_noon_card(
         if parsed.scheme in {"http", "https"} and parsed.netloc:
             canonical_url = f"{parsed.scheme}://{parsed.netloc}{parsed.path}"
 
-    # Extract active selling price (ignoring strikeThrough oldPrice)
     raw_price = ""
     price_el = card.select_one(selectors["price"])
     if price_el:
@@ -276,7 +293,6 @@ def _extract_noon_card(
 
     currency = _infer_noon_currency(canonical_url or page_url)
 
-    # Extract fulfillment / delivery info
     avail_parts: list[str] = []
     fulfill_el = card.select_one(selectors["availability"])
     if fulfill_el:
@@ -309,20 +325,197 @@ def _extract_noon_card(
     }
 
 
+# ----------------------------- Namshi Extractor -----------------------------
+
+
+def _get_namshi_locale_and_currency(url: str) -> tuple[str, str]:
+    """Extract locale prefix (e.g., 'uae-en') and currency code (e.g., 'AED') from a Namshi URL."""
+    parts = [p for p in urlparse(url).path.split("/") if p]
+    locale = parts[0] if parts and "-" in parts[0] else "uae-en"
+    country = locale.split("-", maxsplit=1)[0].lower()
+    currency = NAMSHI_LOCALE_CURRENCY.get(country, "AED")
+    return locale, currency
+
+
+def _build_namshi_url(uri: str, page_url: str, locale: str) -> str:
+    parsed_page = urlparse(page_url)
+    origin = f"{parsed_page.scheme or 'https'}://{parsed_page.netloc or 'www.namshi.com'}"
+    cleaned_uri = uri.split("?")[0].strip()
+    if cleaned_uri.startswith(("http://", "https://")):
+        return cleaned_uri
+    if not cleaned_uri.startswith("/"):
+        cleaned_uri = "/" + cleaned_uri
+    if not cleaned_uri.lower().startswith(f"/{locale.lower()}/"):
+        cleaned_uri = f"/{locale}{cleaned_uri}"
+    return f"{origin}{cleaned_uri}"
+
+
+def _extract_namshi_rsc_payloads(
+    html: str,
+    page_url: str,
+    page_number: int,
+) -> list[dict[str, Any]]:
+    """
+    Extract product dictionaries embedded in Namshi's Next.js RSC flight payload
+    (`self.__next_f.push([1, "..."])`). Fast, complete, and resilient to CSS hash changes.
+    """
+    decoded_chunks: list[str] = []
+    for match in NEXT_FLIGHT_PUSH_REGEX.finditer(html):
+        try:
+            decoded = json.loads(match.group(1))
+            if isinstance(decoded, str) and ("parentSku" in decoded or '"uri":' in decoded):
+                decoded_chunks.append(decoded)
+        except json.JSONDecodeError:
+            continue
+
+    if not decoded_chunks:
+        return []
+
+    locale, currency = _get_namshi_locale_and_currency(page_url)
+    decoder = json.JSONDecoder()
+    payloads: list[dict[str, Any]] = []
+    seen_skus: set[str] = set()
+
+    for chunk in decoded_chunks:
+        # Top-level catalog items start with {"parentSku": ...} (unlike nested groupedProducts)
+        search_pos = 0
+        marker = '{"parentSku":'
+        while True:
+            idx = chunk.find(marker, search_pos)
+            if idx == -1:
+                break
+            try:
+                obj, end_idx = decoder.raw_decode(chunk, idx)
+                search_pos = end_idx
+            except json.JSONDecodeError:
+                search_pos = idx + len(marker)
+                continue
+
+            if not isinstance(obj, dict):
+                continue
+
+            uri = str(obj.get("uri") or "").strip()
+            raw_title = str(obj.get("title") or "").strip()
+            if not uri or not raw_title:
+                continue
+
+            parent_sku = str(obj.get("parentSku") or obj.get("sku") or "").strip()
+            if not parent_sku or parent_sku in seen_skus:
+                continue
+            seen_skus.add(parent_sku)
+
+            brand = str(obj.get("brand") or "").strip()
+            if brand and not raw_title.lower().startswith(brand.lower()):
+                full_title = f"{brand} - {raw_title}"
+            else:
+                full_title = raw_title
+
+            # Prefer active salePrice over crossed-out normalPrice
+            price_val = obj.get("salePrice")
+            if price_val is None or price_val == "":
+                price_val = obj.get("normalPrice")
+
+            avail_parts: list[str] = []
+            stock_info = obj.get("stockInfo")
+            if isinstance(stock_info, dict) and stock_info.get("label"):
+                avail_parts.append(str(stock_info["label"]).strip())
+            if obj.get("isRocket"):
+                avail_parts.append("90 Min Delivery")
+            elif obj.get("isGlobal"):
+                avail_parts.append("Global Delivery")
+            if obj.get("isOutlet"):
+                avail_parts.append("Outlet")
+            availability = " | ".join(avail_parts) if avail_parts else "In stock"
+
+            rating: int | None = None
+            review_summary = obj.get("reviewSummary")
+            if isinstance(review_summary, dict) and review_summary.get("ratingAvg"):
+                try:
+                    rating = max(1, min(5, round(float(review_summary["ratingAvg"]))))
+                except (TypeError, ValueError):
+                    rating = None
+
+            payloads.append(
+                {
+                    "title": full_title,
+                    "price": price_val,
+                    "currency": currency,
+                    "availability": availability,
+                    "rating": rating,
+                    "sku": parent_sku,
+                    "url": _build_namshi_url(uri, page_url, locale),
+                    "page_number": page_number,
+                }
+            )
+
+    return payloads
+
+
+def _extract_namshi_dom_payloads(
+    soup: BeautifulSoup,
+    page_url: str,
+    page_number: int,
+    selectors: dict[str, str],
+) -> list[dict[str, Any]]:
+    """Fallback DOM extractor for client-hydrated Namshi pages without inline RSC JSON."""
+    locale, currency = _get_namshi_locale_and_currency(page_url)
+    payloads: list[dict[str, Any]] = []
+    seen_skus: set[str] = set()
+
+    for link in soup.select("a[href*='/p/']"):
+        href = str(link.get("href", "")).strip()
+        if not href:
+            continue
+        canonical_url = _build_namshi_url(href, page_url, locale)
+        sku_match = NOON_SKU_REGEX.search(urlparse(canonical_url).path)
+        sku = sku_match.group(1) if sku_match else None
+        dedup_key = sku or canonical_url
+        if dedup_key in seen_skus:
+            continue
+        seen_skus.add(dedup_key)
+
+        card = link
+        title_el = card.select_one(selectors["title"])
+        title = " ".join(title_el.get_text(" ", strip=True).split()) if title_el else ""
+        if not title:
+            img = card.select_one("img[alt]")
+            if img and img.get("alt"):
+                title = " ".join(str(img["alt"]).split())
+
+        price_el = card.select_one(selectors["price"])
+        raw_price = price_el.get_text(" ", strip=True) if price_el else ""
+
+        avail_el = card.select_one(selectors["availability"])
+        availability = (
+            " ".join(avail_el.get_text(" ", strip=True).split()) if avail_el else ""
+        ) or "In stock"
+
+        rating = _extract_rating(card, selectors["rating"])
+        payloads.append(
+            {
+                "title": title,
+                "price": raw_price,
+                "currency": currency,
+                "availability": availability,
+                "rating": rating,
+                "sku": sku,
+                "url": canonical_url,
+                "page_number": page_number,
+            }
+        )
+
+    return payloads
+
+
 # --------------------------- PenskeCars Extractor ---------------------------
 
 
 def _find_penske_cards(soup: BeautifulSoup, selectors: dict[str, str]) -> list[Tag]:
-    """
-    Locate PenskeCars vehicle cards reliably using explicit card selectors first,
-    then falling back to enclosing containers around unique `/cars/details-` links.
-    """
     explicit_cards = [
         el
         for el in soup.select(selectors["card"])
         if el.get("data-vin") or el.select_one("a[href*='/cars/details-']")
     ]
-    # Keep only leaf-level vehicle cards (exclude wrapper containers holding multiple cars)
     leaf_cards = [
         el
         for el in explicit_cards
@@ -331,7 +524,6 @@ def _find_penske_cards(soup: BeautifulSoup, selectors: dict[str, str]) -> list[T
     if leaf_cards:
         return leaf_cards
 
-    # Fallback: walk up from each unique /cars/details- link to find its card box
     cards: list[Tag] = []
     seen_hrefs: set[str] = set()
     for link in soup.select("a[href*='/cars/details-']"):
@@ -360,7 +552,6 @@ def _find_penske_cards(soup: BeautifulSoup, selectors: dict[str, str]) -> list[T
 
 
 def _title_from_penske_slug(url: str) -> str:
-    """Turn '/cars/details-2026-Ford-Bronco-1FMEE0RRXTLA71939' into '2026 Ford Bronco'."""
     path = urlparse(url).path.rstrip("/")
     segment = path.rsplit("/", maxsplit=1)[-1]
     if segment.lower().startswith("details-"):
@@ -384,7 +575,6 @@ def _extract_penske_card(
     href = str(link_el.get("href", "")).strip() if link_el else ""
     canonical_url = urljoin(page_url, href.split("?")[0]) if href else ""
 
-    # Extract 17-char VIN as SKU
     vin = str(card.get("data-vin") or "").strip().upper() or None
     if not vin and canonical_url:
         vin_match = VIN_REGEX.search(canonical_url.upper())
@@ -396,7 +586,6 @@ def _extract_penske_card(
         if vin_match:
             vin = vin_match.group(1)
 
-    # Extract title (skip generic CTA button text)
     ignored_cta = {"view details", "details", "check availability", "more info", "save"}
     title = ""
     for el in card.select(selectors["title"]):
@@ -407,7 +596,6 @@ def _extract_penske_card(
     if not title and canonical_url:
         title = _title_from_penske_slug(canonical_url)
 
-    # Extract vehicle price (ignoring monthly payment strings like "$499/mo")
     raw_price = ""
     data_price_el = card.select_one("[data-price]")
     if data_price_el and data_price_el.get("data-price"):
@@ -425,7 +613,6 @@ def _extract_penske_card(
         if match:
             raw_price = f"${match.group(1)}"
 
-    # Extract condition & mileage into availability column
     full_text = " ".join(card.get_text(" ", strip=True).split())
     avail_parts: list[str] = []
     cond_match = PENSKE_CONDITION_REGEX.search(full_text)
@@ -506,25 +693,44 @@ def parse_catalog_page(
     site_key = detect_site_key(page_url)
     active_selectors = selectors or SITE_PROFILES[site_key]
 
-    soup = BeautifulSoup(html, "lxml")
-    if site_key == "penske":
-        cards = _find_penske_cards(soup, active_selectors)
+    raw_payloads: list[dict[str, Any]] = []
+
+    if site_key == "namshi":
+        raw_payloads = _extract_namshi_rsc_payloads(html, page_url, page_number)
+        if not raw_payloads:
+            soup = BeautifulSoup(html, "lxml")
+            raw_payloads = _extract_namshi_dom_payloads(
+                soup, page_url, page_number, active_selectors
+            )
     else:
-        cards = soup.select(active_selectors["card"])
+        soup = BeautifulSoup(html, "lxml")
+        if site_key == "penske":
+            cards = _find_penske_cards(soup, active_selectors)
+        else:
+            cards = soup.select(active_selectors["card"])
+
+        for card in cards:
+            if site_key == "amazon":
+                raw_payloads.append(
+                    _extract_amazon_card(card, page_url, page_number, active_selectors)
+                )
+            elif site_key == "noon":
+                raw_payloads.append(
+                    _extract_noon_card(card, page_url, page_number, active_selectors)
+                )
+            elif site_key == "penske":
+                raw_payloads.append(
+                    _extract_penske_card(card, page_url, page_number, active_selectors)
+                )
+            else:
+                raw_payloads.append(
+                    _extract_books_card(card, page_url, page_number, active_selectors)
+                )
 
     valid_items: list[ScrapedItem] = []
     parse_errors: list[dict[str, Any]] = []
 
-    for idx, card in enumerate(cards):
-        if site_key == "amazon":
-            raw_payload = _extract_amazon_card(card, page_url, page_number, active_selectors)
-        elif site_key == "noon":
-            raw_payload = _extract_noon_card(card, page_url, page_number, active_selectors)
-        elif site_key == "penske":
-            raw_payload = _extract_penske_card(card, page_url, page_number, active_selectors)
-        else:
-            raw_payload = _extract_books_card(card, page_url, page_number, active_selectors)
-
+    for idx, raw_payload in enumerate(raw_payloads):
         try:
             item = ScrapedItem.model_validate(raw_payload)
             valid_items.append(item)
@@ -559,9 +765,6 @@ def parse_catalog_file(
 
 
 if __name__ == "__main__":
-    # Offline test against any saved browser HTML file:
-    #   python parser.py "Online Shopping in Dubai, Abu Dhabi and all UAE.html"
-    #   python parser.py "Vehicles for Sale _ PenskeCars.html"
     if len(sys.argv) < 2:
         print("Usage: python parser.py <saved_page.html> [source_url]")
         raise SystemExit(1)
@@ -575,6 +778,8 @@ if __name__ == "__main__":
         saved_match = SAVED_FROM_URL_REGEX.search(raw_html[:1500])
         if saved_match:
             source_url = saved_match.group(1)
+        elif "namshi" in target_file.name.lower() or "shirts" in target_file.name.lower():
+            source_url = "https://www.namshi.com/uae-en/men-clothing-shirts/"
         elif "noon" in target_file.name.lower():
             source_url = "https://www.noon.com/uae-en/search/?page=1&q=test"
         elif "penske" in target_file.name.lower():
